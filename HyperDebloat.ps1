@@ -20,7 +20,7 @@
     Modes:
         Recommended  removes every GREEN package in one go, after one confirmation
         Custom       a colour-coded list; tick what you want, press Remove
-        Restore      lists everything removed or disabled on the phone (by any tool) and puts it back
+        Restore      lists everything removed, disabled or frozen on the phone (by any tool) and puts it back
 
     Packages are removed for user 0 only (pm uninstall -k --user 0). Nothing is deleted from the
     system partition, and a factory reset restores everything.
@@ -42,7 +42,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$Script:Version = '0.7.0'
+$Script:Version = '0.8.1'
 
 # ----------------------------------------------------------------------------------------------
 # Paths and constants
@@ -356,7 +356,7 @@ function New-Facts {
         OverlayTarget = ''; OverlayState = ''
         Roles = (New-Object System.Collections.Generic.List[string])
         Running = $false
-        InstallTime = ''; Installer = ''
+        InstallTime = ''; Installer = ''; UserDisabled = $false; UserSuspended = $false
     }
 }
 
@@ -418,6 +418,10 @@ function Get-DeviceFacts([hashtable]$Installed) {
         elseif ($line -match '^\s*sharedUser=SharedUserSetting\{\w+\s+([^/\s}]+)') { $f.SharedUser = $Matches[1] }
         elseif ($line -match '^\s*firstInstallTime=(.+)$') { if (-not $f.InstallTime) { $f.InstallTime = $Matches[1].Trim() } }
         elseif ($line -match '^\s*installerPackageName=(\S+)') { if (-not $f.Installer) { $f.Installer = $Matches[1] } }
+        elseif ($line -match '^\s*User 0:') {
+            if ($line -match '\benabled=3\b') { $f.UserDisabled = $true }   # switched off by a user or a tool
+            if ($line -match '\binstalled=true\b.*\bsuspended=true\b') { $f.UserSuspended = $true }   # frozen by this tool
+        }
         elseif ($line -match '^\s*codePath=(\S+)') {
             $part = Get-Partition $Matches[1]
             # The active entry comes first; an updated system app keeps its original partition.
@@ -713,6 +717,7 @@ function Get-Classification($Idx, $Sets, $Facts) {
         if ($null -ne $d -and ($null -eq $setup -or $d -lt $setup)) { $setup = $d }
     }
     $rows = foreach ($p in $Sets.All.Keys) {
+        if ($Facts[$p] -and ($Facts[$p].UserDisabled -or $Facts[$p].UserSuspended)) { continue }   # already switched off or frozen; listed in Restore
         if ($Sets.System.ContainsKey($p)) { Get-Rating -Pkg $p -IsSystem $true -Idx $Idx -Facts $Facts }
         else { Get-OrdinaryRow -Pkg $p -Idx $Idx -Facts $Facts -SetupTime $setup }
     }
@@ -944,13 +949,25 @@ function Save-RemovedState($State) {
 }
 
 function Test-CameBack($Installed) {
+    # Apps this tool removed that are installed again are logged and dealt with automatically:
+    #   first return  -> removed again (update first, then the app);
+    #   second return -> frozen (suspended): it stays installed, so whatever keeps reinstalling it
+    #                    has nothing left to do, but it cannot open and its notifications are hidden;
+    #   unfrozen      -> removed again.
+    # HyperOS refuses "disable" for system apps over USB, so freezing uses suspend.
     $state = Get-RemovedState
-    $back = @($state.Keys | Where-Object { $Installed.ContainsKey($_) } | Sort-Object)
+    if ($state.Count -eq 0) { return }
+    $off = Get-PackageSet 'pm list packages -d --user 0'
+    $back = @($state.Keys | Where-Object {
+        $Installed.ContainsKey($_) -and -not (
+            ($state[$_] -like 'suspended*' -and (Test-SuspendedForUser $_)) -or
+            ($state[$_] -like 'disabled*' -and $off.ContainsKey($_)))
+    } | Sort-Object)
     if ($back.Count -eq 0) { return }
     $file = Join-Path $Script:DeviceDir ("came_back_{0}.txt" -f (Get-Date -Format 'yyyy-MM-dd_HHmmss'))
     $lines = New-Object System.Collections.Generic.List[string]
     $lines.Add("HyperDebloat $Script:Version - removed apps found installed again at $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')")
-    foreach ($p in $back) { $lines.Add("  $p  (removed by this tool at $($state[$p]))") }
+    foreach ($p in $back) { $lines.Add("  $p  (last handled by this tool: $($state[$p]))") }
     foreach ($p in $back) {
         $lines.Add(''); $lines.Add("==== dumpsys package $p")
         foreach ($l in (Invoke-Shell "dumpsys package $p")) {
@@ -963,23 +980,95 @@ function Test-CameBack($Installed) {
         if ($l -match $names -or $l -match '(?i)install-existing|installExisting|installPackage|PackageInstaller') { $lines.Add($l) }
     }
     try { $lines | Set-Content -Path $file -Encoding UTF8 } catch { }
-    foreach ($p in $back) { $state.Remove($p) }
+    Write-Warn "$($back.Count) app(s) removed earlier are back: $($back -join ', ')"
+    if ($DryRun) {
+        Show-Notice "$($back.Count) app(s) you removed earlier are back:`n  $($back -join "`n  ")`n`nDry run: nothing was changed." -Warning
+        return
+    }
+    $null = Invoke-Adb @('logcat', '-G', '16M')   # keep more log, so the next return can be traced
+    $done = New-Object System.Collections.Generic.List[string]
+    $notDone = New-Object System.Collections.Generic.List[string]
+    $updated = Get-UpdatedSystemApps
+    $now = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+    $lines.Add(''); $lines.Add('==== what this tool did')
+    foreach ($p in $back) {
+        if ($state[$p] -like 'again*') {
+            # Second return: removing does not stick for this app, so freeze it in place.
+            $res = if (Suspend-Package $p) { 'Suspended (came back twice)' } else { Remove-OnePackage $p ($updated.ContainsKey($p)) }
+        }
+        else { $res = Remove-OnePackage $p ($updated.ContainsKey($p)) }
+        $lines.Add("  $p -> $res")
+        Write-Info ('{0,-50} {1}' -f $p, $res)
+        if ($res -match '^Success') { $state[$p] = "again $now"; $done.Add("$p - removed again") }
+        elseif ($res -match '^Suspended') { $state[$p] = "suspended $now"; $done.Add("$p - frozen (it came back after removal)") }
+        else { $state.Remove($p); $notDone.Add("$p ($res)") }
+    }
+    try { $lines | Set-Content -Path $file -Encoding UTF8 } catch { }
     Save-RemovedState $state
-    $list = $back -join "`n  "
-    Write-Warn "$($back.Count) app(s) removed earlier are installed again: $($back -join ', ')"
-    Write-Info "The phone's log from now is saved in $file"
-    Show-Notice "$($back.Count) app(s) you removed earlier came back:`n  $list`n`nThe phone's log from this moment is saved in:`n$file`n`nSend that file to the developer (attach it to a GitHub issue) so the cause can be found. You can remove the apps again with Custom." -Warning
+    $Script:CameBackFixed = $true
+    $msg = "$($back.Count) app(s) you removed earlier came back."
+    if ($done.Count) { $msg += "`n`nDealt with:`n  " + ($done -join "`n  ") }
+    $msg += "`n`nAn app that comes back a second time is frozen: it stays on the phone with a greyed-out icon, cannot open, and its notifications are hidden. Whatever keeps reinstalling it then has nothing to do."
+    if ($notDone.Count) { $msg += "`n`nThe phone refused both removing and freezing:`n  " + ($notDone -join "`n  ") }
+    $msg += "`n`nIf you reinstalled one of these yourself, put it back with Restore instead; Restore tells this tool to leave it alone.`n`nDetails: $file"
+    Show-Notice $msg -Warning
 }
 
 function Test-InstalledForUser([string]$Pkg) {
     return (Get-PackageSet "pm list packages --user 0 $Pkg").ContainsKey($Pkg)
 }
 
+function Test-SuspendedForUser([string]$Pkg) {
+    foreach ($l in (Invoke-Shell "dumpsys package $Pkg")) { if ($l -match '^\s*User 0:.*\binstalled=true\b.*\bsuspended=true\b') { return $true } }
+    return $false
+}
+
+function Get-UpdatedSystemApps {
+    # System apps running an update stored on the phone (from the Play Store or GetApps).
+    $set = @{}
+    $sdk = 0
+    [void][int]::TryParse(((Invoke-Shell 'getprop ro.build.version.sdk') -join '').Trim(), [ref]$sdk)
+    # Android 10 and older: "pm uninstall-system-updates" takes no app name and would reset every system app.
+    if ($sdk -lt 30) { return $set }
+    foreach ($l in (Invoke-Shell 'pm list packages -s -f --user 0')) {
+        if ($l -match '^package:(/data/.+)=([A-Za-z][\w\.]*)\s*$') { $set[$Matches[2]] = $true }
+    }
+    return $set
+}
+
+function Suspend-Package([string]$Pkg) {
+    # Freezes an app in place. HyperOS refuses "pm disable-user" for every system app over USB
+    # ("Cannot disable system packages"), but allows suspend.
+    $Script:FreezeError = ((Invoke-Shell "pm suspend --user 0 $Pkg") -join ' ').Trim()
+    $null = Invoke-Shell "am force-stop $Pkg"
+    return (Test-SuspendedForUser $Pkg)
+}
+
+function Remove-OnePackage([string]$Pkg, [bool]$Updated, [switch]$NoFreeze) {
+    # 1. A system app with an update: remove the update first (as Canta does), so the store has
+    #    no installed update to refresh, which is how such apps come back.
+    $pre = ''
+    if ($Updated) {
+        $u = ((Invoke-Shell "pm uninstall-system-updates $Pkg") -join ' ').Trim()
+        if ($u -match 'Success') { $pre = ' (update removed first)' }
+    }
+    # 2. Remove it for the user and check the phone really dropped it.
+    $res = ((Invoke-Shell "pm uninstall -k --user 0 $Pkg") -join ' ').Trim()
+    if ($res -match '^Success') {
+        if (-not (Test-InstalledForUser $Pkg)) { return "Success$pre" }
+        $res = 'Phone said Success, but the app is still installed'
+    }
+    # 3. Not removable: freeze it instead (UAD-ng disables here; HyperOS only allows suspend).
+    if ($NoFreeze) { return $res }
+    if (Suspend-Package $Pkg) { return "Suspended (could not be removed: $res)" }
+    return "$res; freezing refused too: $Script:FreezeError"
+}
+
 function Invoke-PhoneUninstall($Results) {
     # Fallback for apps the ROM refuses to remove over adb (for example Failure [-1000]): open the
     # phone's own uninstall screen, the same one Settings and file managers use, and let the user
     # confirm there. Results are updated in place.
-    $failed = @($Results | Where-Object { $_.Result -notmatch '^Success' })
+    $failed = @($Results | Where-Object { $_.Result -notmatch '^(Success|Suspended)' })
     if ($failed.Count -eq 0 -or $AssumeYes) { return }
     $names = ($failed | ForEach-Object { $_.Package }) -join "`n  "
     $ask = "$($failed.Count) app(s) could not be removed this way:`n  $names`n`nThe phone may still let you uninstall them from its own uninstall screen (the one Settings uses). For each app, the phone will ask; tap OK (or Uninstall) there.`n`nNote: this removes the app completely, or only its update if it is a system app. Restore may not be able to bring it back; you would reinstall it from a store.`n`nTry it?"
@@ -1013,20 +1102,21 @@ function Remove-Packages($Items, [string]$DeviceDir) {
     $Items = ConvertTo-FlatList $Items
     $log = Join-Path $DeviceDir ("removed_{0}.csv" -f (Get-Date -Format 'yyyy-MM-dd_HHmmss'))
     $results = New-Object System.Collections.Generic.List[object]
-    if (-not $DryRun) { $null = Invoke-Adb @('logcat', '-G', '16M') }
+    $updated = @{}
+    if (-not $DryRun) {
+        $null = Invoke-Adb @('logcat', '-G', '16M')
+        $updated = Get-UpdatedSystemApps
+    }
     $i = 0
     foreach ($it in $Items) {
         $i++
         if ($DryRun) { $res = 'DRY-RUN' }
-        else {
-            $res = ((Invoke-Shell "pm uninstall -k --user 0 $($it.Package)") -join ' ').Trim()
-            # Some ROMs answer Success without removing anything, so check the phone really dropped it.
-            if ($res -match '^Success' -and (Test-InstalledForUser $it.Package)) { $res = 'Phone said Success, but the app is still installed' }
-        }
-        $ok = $res -match '^(Success|DRY-RUN)'
-        $color = if ($ok) { 'Green' } else { 'Red' }
+        else { $res = Remove-OnePackage $it.Package ($updated.ContainsKey($it.Package)) -NoFreeze }
+        $ok = $res -match '^(Success|Suspended|DRY-RUN)'
+        $color = if ($res -match '^Suspended') { 'Yellow' } elseif ($ok) { 'Green' } else { 'Red' }
         $shown = $res
-        if ($res -match 'Failure \[-1000\]') { $shown = "$res - blocked by MIUI/HyperOS (protected app), nothing changed" }
+        if ($res -match '^Suspended') { $shown = 'frozen (suspended): the phone would not remove it, so it cannot open and its notifications are hidden' }
+        elseif ($res -match 'Failure \[-1000\]') { $shown = "$res - blocked by MIUI/HyperOS (protected app), nothing changed" }
         elseif ($res -match 'DELETE_FAILED_DEVICE_POLICY_MANAGER') { $shown = "$res - a device administrator protects it, nothing changed" }
         elseif (-not $ok) { $shown = "$res - not removed" }
         Write-Host ('  [{0}/{1}] {2,-50} {3}' -f $i, $Items.Count, $it.Package, $shown) -ForegroundColor $color
@@ -1035,19 +1125,46 @@ function Remove-Packages($Items, [string]$DeviceDir) {
     Write-Host ''
     if ($DryRun) { Write-Info "Dry run: $($Items.Count) packages would be removed. Nothing was changed."; Show-Notice "Dry run: $($Items.Count) package(s) would be removed. Nothing was changed."; return }
     Invoke-PhoneUninstall $results
+    # Whatever the phone still refuses to remove is frozen instead, so it cannot run or show notifications.
+    foreach ($r in @($results | Where-Object { $_.Result -notmatch '^Success' })) {
+        if (-not (Test-InstalledForUser $r.Package)) { continue }
+        if (Suspend-Package $r.Package) {
+            $r.Result = "Suspended (could not be removed: $($r.Result))"
+            Write-Host ('  {0,-50} could not be removed - frozen instead' -f $r.Package) -ForegroundColor Yellow
+        }
+        else { $r.Result = "$($r.Result); freezing refused too: $Script:FreezeError" }
+    }
+    # Apps that come straight back (some ROMs reinstall within seconds) are frozen instead.
+    $gone = @($results | Where-Object { $_.Result -match '^Success' })
+    if ($gone.Count) {
+        Start-Sleep -Seconds 3
+        foreach ($r in $gone) {
+            if ((Test-InstalledForUser $r.Package) -and (Suspend-Package $r.Package)) {
+                $r.Result = 'Suspended (came straight back after removal)'
+                Write-Host ('  {0,-50} came straight back - frozen instead' -f $r.Package) -ForegroundColor Yellow
+            }
+        }
+    }
     $results | Export-Csv -Path $log -NoTypeInformation -Encoding UTF8
     $state = Get-RemovedState
-    foreach ($r in $results) { if ($r.Result -match '^Success') { $state[$r.Package] = ($r.Time -replace 'T', ' ') } }
+    foreach ($r in $results) {
+        $t = ($r.Time -replace 'T', ' ')
+        if ($r.Result -match '^Success') { $state[$r.Package] = $t }
+        elseif ($r.Result -match '^Suspended') { $state[$r.Package] = "suspended $t" }
+    }
     Save-RemovedState $state
-    $done = @($results | Where-Object { $_.Result -match '^Success' }).Count
+    $removed = @($results | Where-Object { $_.Result -match '^Success' }).Count
+    $switched = @($results | Where-Object { $_.Result -match '^Suspended' }).Count
+    $done = $removed + $switched
     if ($done -gt 0) { $Script:NeedScan = $true }
-    Write-Info "Removed $done of $($Items.Count). Log saved: $log"
+    Write-Info "Removed $removed, froze $switched, of $($Items.Count). Log saved: $log"
     Write-Info 'Restore any of them later with this tool (Restore mode).'
-    $failed = @($results | Where-Object { $_.Result -notmatch '^Success' })
+    $failed = @($results | Where-Object { $_.Result -notmatch '^(Success|Suspended)' })
     $failText = if ($failed.Count) { "`n`nNot removed ($($failed.Count)): " + (($failed | ForEach-Object { $_.Package }) -join ', ') + "`n(MIUI/HyperOS protects some apps; nothing changed for those.)" } else { '' }
+    $offText = if ($switched) { "`n`nFrozen instead of removed ($switched): " + (($results | Where-Object { $_.Result -match '^Suspended' } | ForEach-Object { $_.Package }) -join ', ') + "`n(The phone would not remove them. They stay on the phone with a greyed-out icon, cannot open, and their notifications are hidden. Restore unfreezes them.)" } else { '' }
     if ($done -gt 0) {
         Write-Warn 'Reboot the phone now and check the features you rely on (calls, camera, GPS/compass, payments, fingerprint).'
-        if (Read-YesNo "Removed $done of $($Items.Count) package(s).$failText`n`nReboot the phone now? Afterwards, check calls, camera, GPS/compass, payments and fingerprint. Anything removed can be put back with Restore." $false) { Invoke-Adb @('reboot') | Out-Null }
+        if (Read-YesNo "Removed $removed of $($Items.Count) package(s).$offText$failText`n`nReboot the phone now? Afterwards, check calls, camera, GPS/compass, payments and fingerprint. Anything removed can be put back with Restore." $false) { Invoke-Adb @('reboot') | Out-Null }
     }
     else { Show-Notice "Nothing was removed.$failText" -Warning }
 }
@@ -1135,14 +1252,19 @@ function Get-RemovedOnPhone {
     $removed = @{}
     foreach ($p in $known.Keys) { if (-not $installed.ContainsKey($p)) { $removed[$p] = $systemAll.ContainsKey($p) } }
 
-    # Disabled by a user or a tool (enabled=3, DISABLED_USER), as opposed to disabled by default.
+    # Disabled by a user or a tool (enabled=3, DISABLED_USER), as opposed to disabled by default;
+    # and frozen (suspended) by this tool.
     $disabled = @{}
+    $suspended = @{}
     $cur = $null
     foreach ($line in (Invoke-Shell 'dumpsys package packages')) {
         if ($line -match '^\s*Package \[([^\]]+)\]') { $cur = $Matches[1]; continue }
-        if ($cur -and $line -match '^\s*User 0:.*\benabled=3\b' -and $installed.ContainsKey($cur)) { $disabled[$cur] = $true }
+        if ($cur -and $installed.ContainsKey($cur) -and $line -match '^\s*User 0:') {
+            if ($line -match '\benabled=3\b') { $disabled[$cur] = $true }
+            if ($line -match '\binstalled=true\b.*\bsuspended=true\b') { $suspended[$cur] = $true }
+        }
     }
-    return @{ Removed = $removed; Disabled = $disabled; Installed = $installed }
+    return @{ Removed = $removed; Disabled = $disabled; Suspended = $suspended; Installed = $installed }
 }
 
 function Invoke-Restore([string]$Model) {
@@ -1158,7 +1280,7 @@ function Invoke-Restore([string]$Model) {
     foreach ($f in $logs) { foreach ($r in (Import-Csv $f.FullName)) { if ($r.Result -match '^Success') { $when[$r.Package] = ([string]$r.Time).Split('T')[0]; $descOf[$r.Package] = $r.Description } } }
 
     $idx = $null
-    if ($state.Removed.Count + $state.Disabled.Count -gt 0) {
+    if ($state.Removed.Count + $state.Disabled.Count + $state.Suspended.Count -gt 0) {
         Write-Info 'Loading package descriptions...'
         $idx = Build-Index (Get-CommunityLists)
     }
@@ -1191,13 +1313,18 @@ function Invoke-Restore([string]$Model) {
         $items.Add([pscustomobject]@{ Tier = 1; Risk = 'RE-ENABLE'; Action = 'enable'; Package = $p; Description = (Describe $p)
             Phone = 'installed but disabled for your user'; Lists = ''; Reason = 'disabled earlier (this tool, another tool or Settings)' })
     }
+    foreach ($p in ($state.Suspended.Keys | Sort-Object)) {
+        $items.Add([pscustomobject]@{ Tier = 1; Risk = 'UNFREEZE'; Action = 'unsuspend'; Package = $p; Description = (Describe $p)
+            Phone = 'installed but frozen (suspended) for your user'; Lists = ''; Reason = 'frozen by HyperDebloat because it kept coming back' })
+    }
     if ($items.Count -eq 0) { Write-Info 'Nothing has been removed or disabled on this phone.'; Show-Notice 'Nothing has been removed or disabled on this phone, so there is nothing to restore.'; return }
 
     $nR = @($items | Where-Object { $_.Action -eq 'install' }).Count
     $nS = @($items | Where-Object { $_.Action -eq 'store' }).Count
     $nE = @($items | Where-Object { $_.Action -eq 'enable' }).Count
-    Write-Step "Restore: $nR removed system apps, $nE disabled apps, $nS ordinary apps (Play Store)"
-    $picked = ConvertTo-FlatList (Select-Packages -Items $items -Title 'HyperDebloat - Restore' -ActionText 'Restore selected' -Legend 'GREEN = RESTORE (removed system app, comes straight back) or RE-ENABLE (disabled app)  |  YELLOW = PLAY STORE (ordinary app, its Play Store page opens on the phone)')
+    $nF = @($items | Where-Object { $_.Action -eq 'unsuspend' }).Count
+    Write-Step "Restore: $nR removed system apps, $nE disabled apps, $nF frozen apps, $nS ordinary apps (Play Store)"
+    $picked = ConvertTo-FlatList (Select-Packages -Items $items -Title 'HyperDebloat - Restore' -ActionText 'Restore selected' -Legend 'GREEN = RESTORE (removed system app, comes straight back), RE-ENABLE (disabled app) or UNFREEZE (frozen app)  |  YELLOW = PLAY STORE (ordinary app, its Play Store page opens on the phone)')
     if ($picked.Count -eq 0) { Write-Info 'Nothing selected.'; return }
     if (-not (Read-YesNo "Restore $($picked.Count) packages?" $true)) { return }
     $lost = New-Object System.Collections.Generic.List[string]
@@ -1219,6 +1346,11 @@ function Invoke-Restore([string]$Model) {
                 $stillOff = (Get-PackageSet "pm list packages -d --user 0 $($it.Package)").ContainsKey($it.Package)
                 if (-not $stillOff) { $back++; $restored.Add($it.Package); Write-Host ('  {0,-50} re-enabled' -f $it.Package) -ForegroundColor Green }
                 else { Write-Host ('  {0,-50} could not re-enable: {1}' -f $it.Package, $res) -ForegroundColor Red }
+            }
+            'unsuspend' {
+                $res = ((Invoke-Shell "pm unsuspend --user 0 $($it.Package)") -join ' ').Trim()
+                if (-not (Test-SuspendedForUser $it.Package)) { $back++; $restored.Add($it.Package); Write-Host ('  {0,-50} unfrozen' -f $it.Package) -ForegroundColor Green }
+                else { Write-Host ('  {0,-50} could not unfreeze: {1}' -f $it.Package, $res) -ForegroundColor Red }
             }
             'store' {
                 $lost.Add($it.Package)
@@ -1363,7 +1495,9 @@ function Invoke-Scan($Dev) {
     Write-Step 'Scanning the phone (read-only)'
     $sets = Get-PackageSets
     Write-Info "$($sets.All.Count) packages installed ($($sets.System.Count) system)"
+    $Script:CameBackFixed = $false
     try { Test-CameBack $sets.All } catch { Write-Warn "Came-back check skipped: $($_.Exception.Message)" }
+    if ($Script:CameBackFixed) { $sets = Get-PackageSets }
     if (-not $Script:Gui -and -not $AssumeYes) {
         Write-Info 'Tip: open the apps you rely on (file manager, camera, gallery, payments) on the phone'
         Write-Info 'before this scan, so the live-connection check can see what they use.'

@@ -93,11 +93,20 @@ Each package also gets a category from its name, its list description, whether i
 
 - System apps are removed for your user only and can always be restored. Ordinary apps (blue) are removed completely, so Restore can only open their Play Store page; they are never ticked for you.
 - Packages are removed for user 0 only (`pm uninstall -k --user 0`). Nothing is deleted from the system partition, OTA updates keep working, and a factory reset restores everything.
-- Restore does not depend on this tool's logs: it reads the phone's own record of removed and disabled packages, so removals from earlier sessions or other tools can be undone. It checks each app is really back, and if one is not, it says so and offers to open its Play Store page on the phone; your app data is kept.
+- Restore does not depend on this tool's logs: it reads the phone's own record of removed, disabled and frozen packages, so removals from earlier sessions or other tools can be undone. It checks each app is really back, and if one is not, it says so and offers to open its Play Store page on the phone; your app data is kept.
 - After each removal the tool checks the app is really gone; some HyperOS versions answer `Success` and keep the app.
-- Some packages are protected by MIUI/HyperOS and refuse removal over USB (`Failure [-1000]`). For these, and for apps that stayed despite `Success`, the tool offers to open the phone's own uninstall screen for them (the same one Settings uses); tap OK on the phone and it checks the app is gone. An app removed that way is removed completely (or only its update, for a system app), so Restore may not bring it back; reinstall it from a store.
-- The tool remembers what it removed. If a later scan finds one of those apps installed again, it tells you and saves the phone's log from that moment as `came_back_<date>.txt` in the reports folder. Please attach that file to a GitHub issue so the cause can be found.
+- Some packages are protected by MIUI/HyperOS and refuse removal over USB (`Failure [-1000]`). For these, the tool offers to open the phone's own uninstall screen for them (the same one Settings uses); tap OK on the phone and it checks the app is gone. An app removed that way is removed completely (or only its update, for a system app), so Restore may not bring it back; reinstall it from a store. Anything still refused after that is frozen (see below).
 - Every run saves a dated report in `Documents\HyperDebloat\<model>_<build>\`: phone model, HyperOS build, every rating, the phone's evidence, the lists' ratings and the final reasoning. Removals are logged in the same folder.
+
+## Keeping removed apps gone
+
+Without root, no tool can stop Android putting an app back: something on the phone can always reinstall it for your user. HyperDebloat does what the phone allows:
+
+1. **Update removed first.** If a system app runs an update from the Play Store or GetApps (Google TV, for example), the update is removed before the app (`pm uninstall-system-updates`, the same idea as Canta's *Reset to factory version*). Android 11 and newer only; on older versions this command would reset every system app, so it is skipped.
+2. **Frozen if the phone will not remove it.** If the phone refuses the removal, keeps the app despite `Success`, or reinstalls it within seconds, the app is frozen instead (`pm suspend`): it stays on the phone with a greyed-out icon, cannot open, and its notifications are hidden. Other debloaters disable apps here, but HyperOS refuses that for every system app over USB (`Cannot disable system packages`) and refuses hiding too, so suspend is the only option left.
+3. **Removed again if it comes back, frozen if it comes back twice.** Every scan checks the apps you removed. The first time one returns, it is removed again. If it returns a second time, removing clearly does not stick, so it is frozen in place: whatever keeps reinstalling it then has nothing left to do. You see a notice listing what was done, and the phone's log from that moment is saved as `came_back_<date>.txt` in the reports folder.
+
+Frozen apps are left out of the scan list; Restore unfreezes them. If you want an app back that you removed, use Restore (not the Play Store), so the tool knows to leave it alone. Turning off auto-update in the Play Store for apps you remove also helps.
 
 ## Credits
 
